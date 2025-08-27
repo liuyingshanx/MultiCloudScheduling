@@ -19,22 +19,76 @@ type DeployedWorkload struct {
 type Scheduler struct {
 	clouds              []CloudInterface
 	deployedWorkloads   map[string]DeployedWorkload // 工作负载ID -> 部署信息
+	workloadQueue       chan Workload               // 待调度任务队列
+	queueWorkerRunning  bool                        // 队列处理器状态
 	mu                  sync.Mutex
 	healthCheckTicker   *time.Ticker
 	healthCheckInterval time.Duration
 }
 
-// 创建新调度器
-func NewScheduler(clouds []CloudInterface, healthCheckInterval time.Duration) *Scheduler {
+// 创建新调度器，增加队列大小参数
+func NewScheduler(clouds []CloudInterface, healthCheckInterval time.Duration, queueSize int) *Scheduler {
 	return &Scheduler{
 		clouds:              clouds,
 		deployedWorkloads:   make(map[string]DeployedWorkload),
 		healthCheckInterval: healthCheckInterval,
+		workloadQueue:       make(chan Workload, queueSize), // 带缓冲的任务队列
+		queueWorkerRunning:  false,
 	}
+}
+
+// 启动队列处理器，异步处理队列中的任务
+func (s *Scheduler) StartQueueProcessor() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.queueWorkerRunning {
+		return
+	}
+
+	s.queueWorkerRunning = true
+	go func() {
+		fmt.Println("队列处理器已启动，开始处理任务...")
+		for wl := range s.workloadQueue {
+			fmt.Printf("从队列中处理工作负载: %s\n", wl.ID)
+			sandboxID, err := s.Deploy(wl)
+			if err != nil {
+				fmt.Printf("工作负载 %s 调度失败: %v\n", wl.ID, err)
+				// 可在此处添加失败重试逻辑
+			} else {
+				fmt.Printf("工作负载 %s 已调度，沙箱ID: %s\n", wl.ID, sandboxID)
+			}
+		}
+		s.queueWorkerRunning = false
+		fmt.Println("队列处理器已停止")
+	}()
+}
+
+// 停止队列处理器
+func (s *Scheduler) StopQueueProcessor() {
+	close(s.workloadQueue)
+}
+
+// 向队列添加工作负载
+func (s *Scheduler) EnqueueWorkload(wl Workload) error {
+	select {
+	case s.workloadQueue <- wl:
+		return nil
+	default:
+		return errors.New("任务队列已满")
+	}
+}
+
+// 获取当前队列长度
+func (s *Scheduler) GetQueueLength() int {
+	return len(s.workloadQueue)
 }
 
 // 启动健康检查
 func (s *Scheduler) StartHealthCheck() {
+	if s.healthCheckInterval <= 0 {
+		return
+	}
 	s.healthCheckTicker = time.NewTicker(s.healthCheckInterval)
 	go func() {
 		for range s.healthCheckTicker.C {
@@ -77,32 +131,13 @@ func (s *Scheduler) handleFailedWorkload(wlID string, dw DeployedWorkload, cloud
 		fmt.Printf("工作负载 %s 的沙箱 %s 状态异常，已停止\n", wlID, dw.SandboxID)
 	}
 
-	// 移除记录并重新调度
+	// 移除记录并重新加入队列等待调度
 	delete(s.deployedWorkloads, wlID)
-	newCloudID, err := s.ScheduleByPrice(dw.Workload)
-	if err != nil {
-		fmt.Printf("工作负载 %s 重新调度失败: %v\n", wlID, err)
-		return
+	if err := s.EnqueueWorkload(dw.Workload); err != nil {
+		fmt.Printf("工作负载 %s 重新加入队列失败: %v\n", wlID, err)
+	} else {
+		fmt.Printf("工作负载 %s 已重新加入调度队列\n", wlID)
 	}
-
-	newCloud := s.getCloudByID(newCloudID)
-	if newCloud == nil {
-		fmt.Printf("找不到目标云环境 %s\n", newCloudID)
-		return
-	}
-
-	newSandboxID, err := newCloud.DeployWorkload(dw.Workload)
-	if err != nil {
-		fmt.Printf("工作负载 %s 重新部署失败: %v\n", wlID, err)
-		return
-	}
-
-	s.deployedWorkloads[wlID] = DeployedWorkload{
-		Workload:  dw.Workload,
-		CloudID:   newCloudID,
-		SandboxID: newSandboxID,
-	}
-	fmt.Printf("工作负载 %s 已重新调度到 %s，新沙箱ID: %s\n", wlID, newCloudID, newSandboxID)
 }
 
 // 部署工作负载

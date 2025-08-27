@@ -69,14 +69,16 @@ type Workload struct {
 
 ### 代码实现
 
+
 **调度算法设计**
+
+调度器主题是一个FIFO的workqueue，queue里面的元素是待调度的沙箱对象。
 
 在列出的可以做trade off的要素中，选择实现了两种调度算法：
 
 - 基于价格最优的调度
   
 - 均衡调度（LeastAllocated）
-  
 
 **多云适配**
 
@@ -85,3 +87,7 @@ type Workload struct {
 **监控与容错**
 
 调度器定期做sandbox的healthcheck，如果状态有问题，触发Destroy方法并重新调度。
+
+### 运行方式
+
+go run cmd/main.go

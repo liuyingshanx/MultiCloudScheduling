@@ -11,10 +11,17 @@ func main() {
 	awsCloud := src.NewAWSCloud()
 	privateCloud := src.NewPrivateCloud()
 
-	// 创建调度器（不启用健康检查）
-	scheduler := src.NewScheduler([]src.CloudInterface{awsCloud, privateCloud}, time.Second)
-	scheduler.StartHealthCheck()
-	defer scheduler.StopHealthCheck()
+	// 创建调度器（队列大小为10）
+	scheduler := src.NewScheduler(
+		[]src.CloudInterface{awsCloud, privateCloud},
+		time.Second, // 健康检查时间间隔
+		10,          // 队列大小
+	)
+	defer scheduler.StopQueueProcessor()
+
+	// 启动队列处理器
+	scheduler.StartQueueProcessor()
+
 	// 定义测试工作负载
 	testWorkloads := []src.Workload{
 		{
@@ -40,36 +47,33 @@ func main() {
 			CostLimit:        0.3,
 			Affinity:         []string{"aws-1"}, // 亲和AWS
 		},
+		{
+			ID:               "wl-4",
+			Resources:        map[string]src.Quantity{"cpu": 1.0, "memory": 4.0},
+			LatencySensitive: true,
+			SecurityLevel:    "public",
+			CostLimit:        0.1,
+		},
 	}
 
-	// 展示价格最优调度结果
-	fmt.Println("=== 价格最优调度结果 ===")
+	// 向队列添加工作负载
+	fmt.Println("=== 向调度队列添加工作负载 ===")
 	for _, wl := range testWorkloads {
-		cloudID, err := scheduler.ScheduleByPrice(wl)
+		err := scheduler.EnqueueWorkload(wl)
 		if err != nil {
-			fmt.Printf("工作负载 %s 调度失败: %v\n", wl.ID, err)
+			fmt.Printf("工作负载 %s 添加到队列失败: %v\n", wl.ID, err)
 		} else {
-			cost := 0.0
-			// 计算调度成本
-			switch cloudID {
-			case "aws-1":
-				cost = awsCloud.CalculateCost(wl)
-			case "private-1":
-				cost = privateCloud.CalculateCost(wl)
-			}
-			fmt.Printf("工作负载 %s 被调度到 %s，预估成本: $%.2f/小时\n",
-				wl.ID, cloudID, cost)
+			fmt.Printf("工作负载 %s 已添加到调度队列，当前队列长度: %d\n",
+				wl.ID, scheduler.GetQueueLength())
 		}
 	}
 
-	// 展示均衡调度结果
-	fmt.Println("\n=== 均衡负载调度结果 ===")
-	for _, wl := range testWorkloads {
-		cloudID, err := scheduler.ScheduleByBalance(wl)
-		if err != nil {
-			fmt.Printf("工作负载 %s 调度失败: %v\n", wl.ID, err)
-		} else {
-			fmt.Printf("工作负载 %s 被调度到 %s\n", wl.ID, cloudID)
-		}
+	// 等待队列处理完成
+	fmt.Println("\n=== 等待队列处理完成 ===")
+	for scheduler.GetQueueLength() > 0 {
+		fmt.Printf("剩余待处理任务: %d，等待中...\n", scheduler.GetQueueLength())
+		time.Sleep(1 * time.Second)
 	}
+
+	fmt.Println("\n=== 所有任务处理完成 ===")
 }
